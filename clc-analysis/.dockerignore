@@ -1,0 +1,15 @@
+*
+!runtime/
+runtime/*
+!runtime/Dockerfile
+!runtime/requirements.txt
+!runtime/cli.py
+!runtime/handlers.py
+!runtime/ledger.py
+!runtime/vendor/
+runtime/vendor/*
+!runtime/vendor/CLCServerCommandLineTools_26_0_7_64.sh
+!diagnostic/
+diagnostic/*
+!diagnostic/diagnostic_cli.py
+!.dockerignore

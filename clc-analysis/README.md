@@ -106,13 +106,14 @@ Copy-Item 'C:\approved-installers\CLCServerCommandLineTools_26_0_7_64.sh' runtim
 ```
 
 The installer is not committed or downloaded automatically. The build context
-contains only runtime code, dependency/build files, and the named installer;
-never place credentials or sample input there.
+is this directory; the root `.dockerignore` restricts it to the runtime code,
+the CLI diagnostic, dependency/build files, and the named installer. Keep that
+allowlist in place and never add credentials or sample input to the image.
 
 Validate the container on a Docker host:
 
 ```powershell
-docker build --platform linux/amd64 -t clc-analysis-local runtime
+docker build --platform linux/amd64 -t clc-analysis-local -f runtime/Dockerfile .
 docker run --rm --read-only --tmpfs /tmp --entrypoint /bin/bash clc-analysis-local -c 'test -x /opt/clc/clcserver && python -c "import handlers"'
 ```
 
@@ -176,6 +177,55 @@ Stack outputs:
 - `LedgerTable`: request/capacity tracking table.
 - `AlertsTopicArn`: subscribe an approved operational destination and confirm it.
   Until a subscription is configured, SNS is not an operator notification channel.
+
+## Temporary connectivity and CLC CLI diagnostics
+
+To check the CLC server without submitting a job, opt in to a temporary Lambda:
+
+```bash
+cdk diff clc-analysis -c enable_tcp_diagnostic=true --no-change-set
+cdk deploy clc-analysis -c enable_tcp_diagnostic=true
+```
+
+Run these commands from `clc-analysis` with the same AWS account, region, and
+other context options used for the existing deployment. CDK reuses previously
+deployed CloudFormation parameters by default; review the diff before approving.
+If you used `-c existing_dynamodb_endpoint=true`, include it on both commands.
+
+Find `TcpDiagnosticFunctionName` in the CloudFormation stack outputs. In the
+Lambda console, open that function and invoke it with `{}`. It uses the same
+VPC/subnet selection, security group, host, and port as the submit Lambda, but
+receives no CLC credentials and does not access the ledger.
+
+- `{"tcp_connection": "successful"}` means a TCP connection was established.
+- `ConnectionError` with `TimeoutError` or `ConnectionRefusedError` indicates
+  that the connection failed; check the network path and server listener.
+
+To test the CLC CLI and configured service credentials, find
+`ClcCliDiagnosticFunctionName` in the same stack outputs and invoke that Lambda
+with `{}`. It uses the same container image, VPC/subnet selection, security group,
+host, port, username, and password as the submit Lambda. It issues the read-only
+`-I` process-listing command once. It does not submit, cancel, or retrieve jobs,
+and does not return the potentially sensitive process listing or raw CLI output.
+
+- `{"cli_command": "process_listing", "exit_code": 0}` means the CLI exited
+  successfully. Check server logs if authentication or server behavior remains
+  unclear; a zero exit alone does not prove the workflow can be submitted.
+- A timeout, process-start error, or nonzero exit is reported without raw CLI
+  output. Consult restricted server logs for the underlying error.
+
+The TCP test does not check authentication, and neither diagnostic proves that
+workflow submission works. Lambda may select any configured subnet; one success
+does not prove all subnets work. Adding the CLI diagnostic changes the shared
+container image and can update the submit and status Lambdas; review `cdk diff`.
+The CLI still receives the password in a process argument as required by the
+existing runner; do not log commands or relax access to Lambda configuration.
+
+After testing, remove the diagnostic functions by deploying the same stack with
+`-c enable_tcp_diagnostic=false` and the same other context options. Review the
+diff first; do not destroy the analysis stack or its ledger.
+
+Do not resubmit the uncertain analysis while testing connectivity.
 
 ## Start one sample
 

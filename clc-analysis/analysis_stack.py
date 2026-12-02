@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 from aws_cdk import (
-    Aws, CfnOutput, CfnParameter, Duration, RemovalPolicy, Stack,
+    Aws, CfnOutput, CfnParameter, Duration, IgnoreMode, RemovalPolicy, Stack,
     aws_dynamodb as dynamodb,
     aws_ec2 as ec2,
     aws_ecr_assets as ecr_assets,
@@ -136,7 +136,8 @@ class AnalysisStack(Stack):
             function = lambda_.DockerImageFunction(
                 self, name,
                 code=lambda_.DockerImageCode.from_image_asset(
-                    str(Path(__file__).parent / "runtime"),
+                    str(Path(__file__).parent),
+                    file="runtime/Dockerfile", ignore_mode=IgnoreMode.DOCKER,
                     cmd=[f"handlers.{handler}"],
                     platform=ecr_assets.Platform.LINUX_AMD64,
                 ),
@@ -150,6 +151,45 @@ class AnalysisStack(Stack):
             table.grant_read_write_data(function)
             functions.append(function)
         submit_function, status_function = functions
+
+        # Optional diagnostic uses the same network and target but no CLC credentials.
+        diagnostic_enabled = ctx("enable_tcp_diagnostic")
+        if diagnostic_enabled not in (None, True, False, "true", "false"):
+            raise ValueError("enable_tcp_diagnostic must be true or false.")
+        if diagnostic_enabled in (True, "true"):
+            diagnostic = lambda_.Function(
+                self, "TcpDiagnostic",
+                runtime=lambda_.Runtime.PYTHON_3_12,
+                handler="handler.lambda_handler",
+                code=lambda_.Code.from_asset(
+                    str(Path(__file__).parent / "diagnostic"),
+                    exclude=["__pycache__", "*.pyc"],
+                ),
+                timeout=Duration.seconds(15),
+                environment={"CLC_HOST": host.value_as_string, "CLC_PORT": str(port)},
+                vpc=vpc, security_groups=[client_sg],
+                vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+            )
+            CfnOutput(self, "TcpDiagnosticFunctionName", value=diagnostic.function_name)
+            # Use the same CLI image and CLC credentials as submission, but only run -I.
+            cli_diagnostic = lambda_.DockerImageFunction(
+                self, "ClcCliDiagnostic",
+                code=lambda_.DockerImageCode.from_image_asset(
+                    str(Path(__file__).parent),
+                    file="runtime/Dockerfile", ignore_mode=IgnoreMode.DOCKER,
+                    cmd=["diagnostic_cli.lambda_handler"],
+                    platform=ecr_assets.Platform.LINUX_AMD64,
+                ),
+                architecture=lambda_.Architecture.X86_64,
+                timeout=Duration.seconds(90), memory_size=2048,
+                environment={
+                    "CLC_HOST": host.value_as_string, "CLC_PORT": str(port),
+                    "CLC_USER": user.value_as_string, "CLC_PASSWORD": password.value_as_string,
+                },
+                vpc=vpc, security_groups=[client_sg],
+                vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+            )
+            CfnOutput(self, "ClcCliDiagnosticFunctionName", value=cli_diagnostic.function_name)
 
         # This role is used by the per-sample workflow, not by Lambda or the CLC server.
         # It permits the one state machine to submit jobs and check their status.
